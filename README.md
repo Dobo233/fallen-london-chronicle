@@ -15,7 +15,8 @@
 - **完整记录**：故事开头、全部选项（含挑战说明、解锁条件）、你的选择、结果正文、全部变化；同一选项在不同进度下的不同文字都会分别保存。
 - **沦敦风格的回顾面板**：字体、配色、纸张纹理、图标与游戏一致；全文搜索、按角色/故事筛选、星标、笔记。
 - **自动整理**：同一个故事里的多次选择合并成一张故事卡；选项和结果完全相同的重复只显示一次；故事页文字随进度变化时自动分段。
-- **📖 日志本**：把属于同一条大故事的事件收进一本本日志，按章节排序；游戏里直接接续的故事会被自动发现，一键建成日志本。
+- **📖 日志本**：把属于同一条大故事的事件收进一本本日志。可以**多选**一次收入很多个故事（Shift 连选）；游戏里直接接续的故事会被自动发现，一键建成日志本。
+- **🧵 线索板**：日志本可以像侦探线索板一样看：故事钉在软木板上，红线串起你实际走过的路线和分支，同一故事的不同进度分成不同卡片；可以拖动摆放、自己拉线、贴便签。也可以按游戏进程顺序阅读，或者切换成流程图样式。
 - **翻译**：开着 Chrome 自带翻译（或沉浸式翻译等）玩时，逐项保存译文，可切换“原文 / 译文 / 对照”。
 - **游戏日志联动**：在游戏里“保存到日志”的条目会被标记；导入游戏日志时会和完整记录合并。
 - **随时暂停**：右下角的记录开关（快捷键 Alt+K）。按钮可以按住拖到屏幕任意位置，也可以切成只显示图标的紧凑样式，手机上不挡游戏。
@@ -58,7 +59,7 @@
 
 - 所有记录**只保存在你自己的浏览器里**（IndexedDB），不会上传到任何地方。清除浏览器数据会删除它们——请定期“导出 → 完整备份 JSON”。
 - 工具只**旁听**游戏收到的数据，不修改、也不额外发送游戏请求。唯一的主动请求，是你点“导入游戏日志”时，用你当前的登录状态**只读地**读取你自己的日志。
-- 仓库里不包含任何游戏文字或图片。图标和纸张纹理在显示时直接从游戏官方服务器加载。
+- 仓库里不包含任何游戏文字或图片（线索板的软木、纸张、图钉纹理是作者用 AI 生成的原创素材，在 `src/art/`）。游戏图标和面板底纹在显示时直接从游戏官方服务器加载。
 
 ## 开发
 
@@ -85,7 +86,8 @@ python build.py        # 从 src/ 生成 dist/（插件文件夹与 zip、Tamper
 
 - Review panel styled like the game itself, with search, filters, stars and notes
 - Repeated choices in one storylet merged into a single story card; identical outcomes shown once; text that changes with your progress shown in stages
-- "Journals" (📖 日志本): organise storylets into chapters of a larger story, with automatic suggestions for directly linked storylets
+- "Journals" (📖 日志本): organise storylets into chapters of a larger story (multi-select with Shift-click to file many at once), with automatic suggestions for linked storylets
+- Clue board (🧵 线索板): each journal can be viewed as a detective's corkboard (or a flowchart) — storylets pinned as cards, red string tracing the route you actually took, branches and repeated visits to hub storylets shown, with draggable cards, your own strings and sticky notes; or read it in the order you played
 - Per-element capture of page translations (e.g. Chrome's built-in translate), switchable original / translation / side-by-side
 - Import the in-game journal and merge it with full records
 - Export to HTML, Markdown, TXT and JSON backup; offline reader included

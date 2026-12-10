@@ -3,10 +3,14 @@ src = pathlib.Path(__file__).parent / 'src'
 dist = pathlib.Path(__file__).parent / 'dist'
 dist.mkdir(exist_ok=True)
 css = (src/'ui.css').read_text(encoding='utf-8')
+# 线索板美术素材（由本机 Codex 生成）：内嵌为 data URI，插件和脚本都不用额外加载文件
+import base64 as _b64
+for _tok, _f, _mime in (('__ART_CORK__', 'cork.jpg', 'image/jpeg'), ('__ART_PAPER__', 'paper.jpg', 'image/jpeg'), ('__ART_PIN__', 'pin.png', 'image/png')):
+    css = css.replace(_tok, 'data:' + _mime + ';base64,' + _b64.b64encode((src/'art'/_f).read_bytes()).decode())
 ui = (src/'ui.js').read_text(encoding='utf-8')
 core = (src/'core.js').read_text(encoding='utf-8')
 viewer = (src/'viewer.js').read_text(encoding='utf-8')
-VERSION = '1.6.0'
+VERSION = '1.7.0'
 REPO = 'Dobo233/fallen-london-chronicle'
 header = f"""// ==UserScript==
 // @name         沦敦故事回顾 Fallen London Chronicle

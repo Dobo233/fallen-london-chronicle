@@ -65,7 +65,7 @@ window.play2 = async function(){
   // UI
   await p.keyboard.press('Alt+j');
   await p.waitForTimeout(500);
-  await p.locator('#flc-host >> .list').evaluate(el => el.scrollTop = 560); await p.waitForTimeout(300); await p.screenshot({ path: path.join(__dirname, 'panel.png') }); await p.locator('#flc-host >> .list').evaluate(el => el.scrollTop = 0);
+  await p.locator('#flc-host >> main.list:not(.bmain)').evaluate(el => el.scrollTop = 560); await p.waitForTimeout(300); await p.screenshot({ path: path.join(__dirname, 'panel.png') }); await p.locator('#flc-host >> main.list:not(.bmain)').evaluate(el => el.scrollTop = 0);
   await p.locator('#flc-host >> input.q').fill('jade');
   await p.waitForTimeout(400);
   console.log('search count:', await p.locator('#flc-host >> .count').textContent());

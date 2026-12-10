@@ -535,6 +535,119 @@ var FLC = (function () {
     });
     return lines;
   }
+  /* ---------- 故事进程：按“一次来访”切开记录，同一故事的不同进度分开 ---------- */
+  var VISIT_GAP = 45 * 60 * 1000;
+  function stageText(r) { return htmlToText((r.storylet || {}).description || '').replace(/\s+/g, ' ').trim(); }
+  function wordBag(s) { var m = {}; (s.toLowerCase().match(/[\w一-鿿'-]+/g) || []).forEach(function (w) { m[w] = (m[w] || 0) + 1; }); return m; }
+  /** 两段故事页文字有多像（0~1）：只差几个词的（比如数值、名字）算同一进度 */
+  function textSim(a, b) {
+    if (a === b) return 1;
+    var A = wordBag(a), B = wordBag(b), na = 0, nb = 0, c = 0;
+    Object.keys(A).forEach(function (w) { na += A[w]; if (B[w]) c += Math.min(A[w], B[w]); });
+    Object.keys(B).forEach(function (w) { nb += B[w]; });
+    return na + nb ? 2 * c / (na + nb) : 1;
+  }
+  /** 每个故事的“进度”：故事页文字明显不同就算新进度，按第一次出现编号。返回 rec.id → {key, stage, of} */
+  function stagesOf(recs) {
+    var per = {}, out = {};
+    recs.forEach(function (r) {
+      var k = storyKey(r); if (!k || r.kind === 'journal') return;
+      var p = per[k] = per[k] || { reps: [] }, s = stageText(r), idx = -1;
+      for (var i = 0; i < p.reps.length; i++) if (p.reps[i] === s || textSim(p.reps[i], s) >= 0.8) { idx = i; break; }
+      if (idx < 0) { idx = p.reps.length; p.reps.push(s); }
+      out[r.id] = { key: k, stage: idx };
+    });
+    recs.forEach(function (r) { var o = out[r.id]; if (o) o.of = per[o.key].reps.length; });
+    return out;
+  }
+  /** 把全部记录切成“片段”：同一角色、同一故事、同一进度、中间没有隔太久的连续选择算一段 */
+  function stepsOf(recs) {
+    var list = recs.filter(function (r) { return storyKey(r) && r.kind !== 'journal'; }).sort(function (a, b) { return a.t - b.t; });
+    var st = stagesOf(list), steps = [], cur = null, lastByChar = {};
+    list.forEach(function (r) {
+      var s = st[r.id], prev = lastByChar[r.char || ''];
+      if (prev && prev.key === s.key && prev.stage === s.stage && r.t - prev.t1 < VISIT_GAP) { prev.recs.push(r); prev.t1 = r.t; return; }
+      cur = { key: s.key, stage: s.stage, of: s.of, char: r.char || '', recs: [r], t0: r.t, t1: r.t };
+      steps.push(cur); lastByChar[r.char || ''] = cur;
+    });
+    return steps;
+  }
+  /** 把片段合成“来访”：同一角色连续停留在同一个故事里的几段（中间进度可以变）算一次来访。only：只看这些故事 */
+  function visitsOf(steps, only) {
+    var visits = [], seen = {}, lastByChar = {}, gapByChar = {};
+    steps.forEach(function (s) {
+      if (only && !only[s.key]) { if (lastByChar[s.char]) gapByChar[s.char] = (gapByChar[s.char] || 0) + 1; lastByChar[s.char] = lastByChar[s.char] && { v: lastByChar[s.char].v, broken: true }; return; }
+      var prev = lastByChar[s.char];
+      if (prev && !prev.broken && prev.v.key === s.key && s.t0 - prev.v.t1 < VISIT_GAP) { var pv = prev.v; pv.steps.push(s); pv.recs = pv.recs.concat(s.recs); pv.t1 = s.t1; return; }
+      var v = { key: s.key, stage: s.stage, of: s.of, char: s.char, steps: [s], recs: s.recs.slice(), t0: s.t0, t1: s.t1, nth: (seen[s.key] = (seen[s.key] || 0) + 1),
+                prev: prev ? prev.v : null, skipped: gapByChar[s.char] || 0 };
+      visits.push(v); lastByChar[s.char] = { v: v }; gapByChar[s.char] = 0;
+    });
+    return visits;
+  }
+  function bookKeys(book) { var keys = {}; (book.chapters || []).forEach(function (c) { keys[c.key] = 1; }); return keys; }
+  function journalOnly(keys, recs) {
+    var out = [];
+    recs.forEach(function (r) { var k = storyKey(r); if (k && keys[k] && k.indexOf('j:') === 0) out.push({ key: k, stage: 0, of: 1, char: r.char || '', steps: [], recs: [r], t0: r.t, t1: r.t, nth: 1, prev: null, skipped: 0 }); });
+    return out;
+  }
+  /** 一本日志的“游戏进程”：按时间排列的来访 */
+  function bookVisits(book, recs) {
+    var keys = bookKeys(book);
+    return visitsOf(stepsOf(recs), keys).concat(journalOnly(keys, recs)).sort(function (a, b) { return a.t0 - b.t0; });
+  }
+  /** 线索板用的图：节点 = 某个故事在你进入时所处的进度（同一进度的多次来访合成一张卡）；连线 = 你实际从一处走到另一处，标上离开前选的选项 */
+  function bookGraph(book, recs) {
+    var keys = bookKeys(book), visits = visitsOf(stepsOf(recs), keys), nodes = {}, order = [], edges = {};
+    visits.forEach(function (v) {
+      var id = v.key + '#' + v.stage, n = nodes[id];
+      if (!n) { n = nodes[id] = { id: id, key: v.key, stage: v.stage, of: v.of, visits: [], n: 0, t0: v.t0 }; order.push(n); }
+      n.visits.push(v); n.n += v.recs.length; v.node = n;
+      var p = v.prev;
+      if (p && p.node && p.node !== n) {
+        var ek = p.node.id + '>' + id, e = edges[ek], last = p.recs[p.recs.length - 1];
+        if (!e) e = edges[ek] = { a: p.node.id, b: id, n: 0, labels: [], later: true };
+        e.n++;
+        var lb = htmlToText((last.branch || {}).name || '');
+        if (lb && e.labels.indexOf(lb) < 0) e.labels.push(lb);
+        if (v.t0 - p.t1 < 6 * 3600 * 1000 && !v.skipped) e.later = false;
+      }
+    });
+    journalOnly(keys, recs).forEach(function (v) {
+      var n = { id: v.key + '#0', key: v.key, stage: 0, of: 1, visits: [v], n: 1, t0: v.t0 };
+      nodes[n.id] = n; order.push(n);
+    });
+    order.forEach(function (n) {
+      var rs = []; n.visits.forEach(function (v) { rs = rs.concat(v.recs); });
+      var info = storyInfo(rs); n.name = info.name; n.image = info.image;
+      var st = (n.visits[0].recs[0] || {}).storylet || {}; n.teaser = htmlToText(st.teaser || st.description || '').replace(/\s+/g, ' ').slice(0, 150);
+      n.stages = 0; n.visits.forEach(function (v) { n.stages = Math.max(n.stages, v.steps.length); });
+    });
+    order.sort(function (a, b) { return a.t0 - b.t0; });
+    return { nodes: nodes, order: order, edges: Object.keys(edges).map(function (k) { return edges[k]; }) };
+  }
+  /** 自动排版：按游戏里的先后分层（同一层 = 从同一处分出去的分支），再像读书一样一行行“蛇形”排开 */
+  function layoutGraph(g, opt) {
+    opt = opt || {};
+    var W = opt.w || 200, H = opt.h || 150, GX = opt.gx || 74, GY = opt.gy || 86, COLS = Math.max(2, opt.cols || 5);
+    var rank = {}, idx = {};
+    g.order.forEach(function (n, i) { idx[n.id] = i; });
+    var preds = {}; g.edges.forEach(function (e) { if (idx[e.a] < idx[e.b]) (preds[e.b] = preds[e.b] || []).push(e.a); });
+    var prevRank = -1;
+    g.order.forEach(function (n) {
+      var ps = preds[n.id] || [];
+      rank[n.id] = ps.length ? Math.max.apply(null, ps.map(function (p) { return rank[p] + 1; })) : prevRank + 1;
+      prevRank = Math.max(prevRank, rank[n.id]);
+    });
+    var seq = g.order.slice().sort(function (a, b) { return rank[a.id] - rank[b.id] || a.t0 - b.t0; }), pos = {};
+    seq.forEach(function (n, i) {
+      var row = Math.floor(i / COLS), col = i % COLS; if (row % 2 === 1) col = COLS - 1 - col;
+      var h = 0; for (var k = 0; k < n.id.length; k++) h = (h * 33 + n.id.charCodeAt(k)) | 0;
+      var jx = opt.jitter ? ((h & 31) - 16) : 0, jy = opt.jitter ? (((h >> 5) & 31) - 16) : 0;
+      pos[n.id] = [col * (W + GX) + jx, row * (H + GY) + jy + (opt.jitter ? 10 : 0)];
+    });
+    return pos;
+  }
   function newBookId() { return 'book-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7); }
   /** 导出一本日志：网页 / Markdown / 纯文本 */
   function exportBook(book, byKey, fmt, css) {
@@ -734,8 +847,8 @@ var FLC = (function () {
     recs.forEach(enrich);
     var g = groupOptions(recs), first = g.chron[0], last = g.chron[g.chron.length - 1];
     var st = last.storylet && last.storylet.description ? last.storylet : first.storylet;
-    var h = ['<div class="fl-group">'];
-    var gk = storyKey(last), sameDay = fmtTime(first.t).slice(0, 10) === fmtTime(last.t).slice(0, 10);
+    var gk = storyKey(last), h = ['<div class="fl-group"' + (gk && !opt.static ? ' data-key="' + esc(gk) + '"' : '') + '>'];
+    var sameDay = fmtTime(first.t).slice(0, 10) === fmtTime(last.t).slice(0, 10);
     h.push('<div class="meta fl-gmeta"><time>' + fmtTime(first.t) + ' – ' + (sameDay ? fmtTime(last.t).slice(11) : fmtTime(last.t)) + '</time>' +
       (last.char ? '<span>· ' + esc(last.char) + '</span>' : '') + (last.area ? '<span>· ' + esc(last.area) + '</span>' : '') +
       '<span class="gcount">同一故事 · ' + recs.length + ' 次选择</span>' + bookChips(gk) + '<span class="sp"></span>' +
@@ -861,6 +974,7 @@ var FLC = (function () {
       '<select class="view" title="显示样式"><option value="fl">沦敦风格</option><option value="compact">紧凑</option></select>' +
       '<select class="sort"><option value="desc">新 → 旧</option><option value="asc">旧 → 新</option></select>' +
       '<button data-h="books" class="bookbtn" title="按日志本整理、阅读故事">📖 日志本</button>' +
+      '<button data-h="sel" class="selbtn" title="一次选很多个故事，收进日志本">☑ 多选</button>' +
       '<div class="drop"><button data-h="export">导出 ▾</button><div class="menu hidden export-menu">' +
       '<div class="hint">导出当前筛选出的 <b class="n"></b> 条</div>' +
       '<button data-x="html">网页 HTML（适合阅读、打印）</button>' +
@@ -980,6 +1094,7 @@ var FLC = (function () {
           }
         });
       });
+      if (sel.on || sel.order.length) markSel(list);
       if (gShown < groups.length) {
         var b = document.createElement('button'); b.className = 'more'; b.textContent = '继续加载（还有 ' + (filtered.length - shown) + ' 条）';
         b.onclick = more; box.appendChild(b);
@@ -1127,6 +1242,7 @@ var FLC = (function () {
 
     function setBooksMode(on) {
       booksMode = on; closeBookMenu();
+      if (!on) { root.querySelector('.panel').classList.remove('wide'); }
       list.classList.toggle('hidden', on); bookWrap.classList.toggle('hidden', !on);
       bookBtn.classList.toggle('on', on); header.classList.toggle('booksmode', on);
       if (on) (loaded ? Promise.resolve() : load()).then(renderBooks);
@@ -1143,6 +1259,7 @@ var FLC = (function () {
     }
     function renderBooks() {
       setBookIndex(books);
+      bmain.classList.remove('boardmode'); root.querySelector('.panel').classList.remove('wide');
       var m = recsByKey(), lines = suggestedLines(), unfiled = Object.keys(m).filter(function (k) { return !BOOK_INDEX[k]; });
       var valid = curBook === 'sugg' || curBook === 'unfiled' || books.some(function (b) { return b.id === curBook; });
       if (!curBook || !valid) curBook = books.length ? books[0].id : (lines.length ? 'sugg' : 'unfiled');
@@ -1161,36 +1278,304 @@ var FLC = (function () {
       bmain.scrollTop = 0;
       fixClamps(bmain);
     }
+    /* ---------- 日志本 · 线索板 ---------- */
+    var BW = 200, BH = 156, boardView = {};
+    function boardData(b) {
+      var d = b.board = b.board || {};
+      d.pos = d.pos || {}; d.links = d.links || []; d.notes = d.notes || [];
+      if (!d.theme) d.theme = 'cork';
+      if (d.labels == null) d.labels = true;
+      return d;
+    }
+    function hashRot(id) { var h = 0; for (var i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) | 0; return ((h % 7) - 3) * 0.6; }
+    function renderBoard(b, host) {
+      var d = boardData(b), g = bookGraph(b, all), auto = layoutGraph(g, { w: BW, h: BH, jitter: d.theme === 'cork', gx: 62, cols: Math.max(3, Math.min(7, Math.floor(((host.clientWidth || 900) - 30) / (BW + 62)))) });
+      var pos = {}; g.order.forEach(function (n) { pos[n.id] = d.pos[n.id] ? d.pos[n.id].slice() : auto[n.id]; });
+      var view = boardView[b.id] = boardView[b.id] || { x: 40, y: 30, z: 1, fit: true }, linkFrom = null, selected = null;
+      host.innerHTML =
+        '<div class="board theme-' + esc(d.theme) + (d.labels ? ' labels' : '') + '">' +
+        '<div class="bd-tools">' +
+          '<span class="bd-seg"><button data-bd="theme" data-v="cork" class="' + (d.theme === 'cork' ? 'on' : '') + '">🧵 线索板</button><button data-bd="theme" data-v="flow" class="' + (d.theme === 'flow' ? 'on' : '') + '">▦ 流程图</button></span>' +
+          '<label class="bd-chk"><input type="checkbox" data-bd="labels"' + (d.labels ? ' checked' : '') + '> 线上写选项</label>' +
+          '<span class="sp"></span>' +
+          '<button data-bd="link" title="依次点两张卡片，在它们之间拉一根线（再点一次同样两张卡片可以剪断）">✂ 拉线</button>' +
+          '<button data-bd="note" title="在板上加一张便签">＋ 便签</button>' +
+          '<button data-bd="relayout" title="清除手动摆放的位置，重新自动排版">自动排版</button>' +
+          '<button data-bd="fit" title="让整块板放进窗口">适应窗口</button>' +
+          '<button data-bd="zout" title="缩小">－</button><button data-bd="zin" title="放大">＋</button>' +
+        '</div>' +
+        '<div class="bd-view"><div class="bd-stage"><svg class="bd-svg" xmlns="http://www.w3.org/2000/svg"><defs>' +
+          '<marker id="bd-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" class="bd-arrhead"/></marker></defs><g class="bd-edges"></g></svg>' +
+          '<div class="bd-lbls"></div><div class="bd-cards"></div><div class="bd-lbls top"></div></div>' +
+          '<div class="bd-hint hidden"></div></div>' +
+        '<aside class="bd-drawer hidden"><div class="bd-dh"><span class="bd-dt"></span><button data-bd="close" title="关闭">✕</button></div><div class="bd-db fl-tab"></div></aside>' +
+        '</div>';
+      var board = host.querySelector('.board'), vw = board.querySelector('.bd-view'), stage = board.querySelector('.bd-stage'), svgG = board.querySelector('.bd-edges'), svg = board.querySelector('.bd-svg'),
+          cardsEl = board.querySelector('.bd-cards'), lblEl = board.querySelector('.bd-lbls'), lblTop = board.querySelector('.bd-lbls.top'), drawer = board.querySelector('.bd-drawer'), hint = board.querySelector('.bd-hint');
+      if (!g.order.length && !d.notes.length) { vw.innerHTML = '<div class="empty">这本日志还没有故事。先在记录列表或“未归类的故事”里多选几个故事收进来。</div>'; return; }
+
+      function cardHtml(n) {
+        var p = pos[n.id], sub = [];
+        if (n.of > 1) sub.push('进度 ' + (n.stage + 1) + ' / ' + n.of);
+        if (n.visits.length > 1) sub.push('来过 ' + n.visits.length + ' 次');
+        sub.push(n.n + ' 条');
+        return '<div class="bd-card' + (n.of > 1 ? ' staged' : '') + '" data-n="' + esc(n.id) + '" style="left:' + p[0] + 'px;top:' + p[1] + 'px;--rot:' + hashRot(n.id) + 'deg">' +
+          '<span class="bd-pin"></span>' + icon(n.image, 'bd-img', true) +
+          '<div class="bd-t">' + esc(n.name) + '</div><div class="bd-sub">' + esc(sub.join(' · ')) + '</div>' +
+          (n.teaser ? '<div class="bd-teaser">' + esc(n.teaser) + '</div>' : '') + '</div>';
+      }
+      function noteHtml(nt) {
+        return '<div class="bd-card bd-note" data-note="' + esc(nt.id) + '" style="left:' + nt.x + 'px;top:' + nt.y + 'px;--rot:' + hashRot(nt.id) + 'deg"><span class="bd-pin"></span>' +
+          '<button class="bd-x" data-bd="delnote" title="撕掉这张便签">✕</button><textarea placeholder="写下你的推理……">' + esc(nt.text || '') + '</textarea></div>';
+      }
+      cardsEl.innerHTML = g.order.map(cardHtml).join('') + d.notes.map(noteHtml).join('');
+      function nodePos(id) { if (pos[id]) return pos[id]; var nt = d.notes.find(function (x) { return x.id === id; }); return nt ? [nt.x, nt.y] : null; }
+      function anchor(id, end) {
+        var p = nodePos(id); if (!p) return null;
+        if (d.theme === 'cork') return [p[0] + BW / 2, p[1] + 3];
+        return end === 'in' ? [p[0] + BW / 2, p[1]] : [p[0] + BW / 2, p[1] + BH];
+      }
+      function pathFor(a, b, custom) {
+        var A = anchor(a, 'out'), B = anchor(b, 'in'); if (!A || !B) return null;
+        if (d.theme === 'cork') {
+          var mx = (A[0] + B[0]) / 2, my = (A[1] + B[1]) / 2, dist = Math.hypot(B[0] - A[0], B[1] - A[1]);
+          return 'M' + A[0] + ',' + A[1] + ' Q' + mx + ',' + (my + 18 + dist * 0.12) + ' ' + B[0] + ',' + B[1];
+        }
+        if (B[1] > A[1] + 20) { var k = Math.max(40, (B[1] - A[1]) / 2); return 'M' + A[0] + ',' + A[1] + ' C' + A[0] + ',' + (A[1] + k) + ' ' + B[0] + ',' + (B[1] - k) + ' ' + B[0] + ',' + B[1]; }
+        // 往回走（再次来到之前的故事）：从卡片侧边绕出去
+        var pa = nodePos(a), pb = nodePos(b), ax = pa[0] + BW, ay = pa[1] + BH / 2, bx = pb[0] + BW, by = pb[1] + BH / 2, out = Math.max(ax, bx) + 60 + Math.abs(ay - by) * 0.08;
+        return 'M' + ax + ',' + ay + ' C' + out + ',' + ay + ' ' + out + ',' + by + ' ' + (bx + 2) + ',' + by;
+      }
+      function drawEdges() {
+        var h = [], lbl = [], lblHot = [];
+        g.edges.forEach(function (e, i) {
+          var dd = pathFor(e.a, e.b); if (!dd) return;
+          h.push('<path class="bd-e' + (e.later ? ' later' : '') + (selected && (e.a === selected || e.b === selected) ? ' hot' : '') + '" data-e="' + i + '" d="' + dd + '" marker-end="' + (d.theme === 'flow' ? 'url(#bd-arr)' : '') + '"/>');
+        });
+        d.links.forEach(function (l, i) {
+          var dd = pathFor(l.a, l.b, true); if (!dd) return;
+          h.push('<path class="bd-e custom" data-l="' + i + '" d="' + dd + '" marker-end="' + (d.theme === 'flow' ? 'url(#bd-arr)' : '') + '"/>');
+        });
+        svgG.innerHTML = h.join('');
+        if (d.labels) {
+          svgG.querySelectorAll('path[data-e]').forEach(function (p) {
+            var e = g.edges[+p.getAttribute('data-e')]; if (!e.labels.length) return;
+            var L = p.getTotalLength(), m = p.getPointAtLength(L / 2), full = e.labels.join(' / ');
+            var hot = selected && (e.a === selected || e.b === selected);
+            (hot ? lblHot : lbl).push('<span class="bd-lbl' + (hot ? ' hot' : '') + '" style="left:' + m.x + 'px;top:' + m.y + 'px" title="' + esc(full + (e.n > 1 ? '（' + e.n + ' 次）' : '')) + '">' + esc(full.length > 26 ? full.slice(0, 25) + '…' : full) + (e.n > 1 ? ' ×' + e.n : '') + '</span>');
+          });
+        }
+        lblEl.innerHTML = lbl.join(''); lblTop.innerHTML = lblHot.join('');
+        // 画布大小
+        var maxX = 0, maxY = 0;
+        g.order.forEach(function (n) { maxX = Math.max(maxX, pos[n.id][0] + BW); maxY = Math.max(maxY, pos[n.id][1] + BH); });
+        d.notes.forEach(function (nt) { maxX = Math.max(maxX, nt.x + BW); maxY = Math.max(maxY, nt.y + BH); });
+        svg.setAttribute('width', maxX + 300); svg.setAttribute('height', maxY + 200);
+        stage.style.width = (maxX + 300) + 'px'; stage.style.height = (maxY + 200) + 'px';
+      }
+      function applyView() { stage.style.transform = 'translate(' + view.x + 'px,' + view.y + 'px) scale(' + view.z + ')'; board.style.setProperty('--z', view.z); }
+      function fit() {
+        var maxX = 0, maxY = 0, minX = 1e9, minY = 1e9;
+        g.order.forEach(function (n) { var p = pos[n.id]; minX = Math.min(minX, p[0]); minY = Math.min(minY, p[1]); maxX = Math.max(maxX, p[0] + BW); maxY = Math.max(maxY, p[1] + BH); });
+        d.notes.forEach(function (nt) { minX = Math.min(minX, nt.x); minY = Math.min(minY, nt.y); maxX = Math.max(maxX, nt.x + BW); maxY = Math.max(maxY, nt.y + BH); });
+        if (minX > maxX) { minX = minY = 0; maxX = maxY = 400; }
+        var W = vw.clientWidth || 800, H = vw.clientHeight || 600;
+        // 太大时只按宽度适应（再往下滚动看），保证字还认得出
+        view.z = Math.max(0.35, Math.min(1, (W - 60) / (maxX - minX + 80), Math.max((H - 60) / (maxY - minY + 80), 0.6)));
+        view.x = (W - (maxX - minX) * view.z) / 2 - minX * view.z; if (view.x < 20 - minX * view.z) view.x = 20 - minX * view.z;
+        view.y = 24 - minY * view.z; view.fit = false; applyView();
+      }
+      drawEdges();
+      requestAnimationFrame(function () { if (view.fit) fit(); else applyView(); });
+
+      function save() { saveBook(b); }
+      function setHint(t) { hint.textContent = t || ''; hint.classList.toggle('hidden', !t); }
+      function select(id) {
+        selected = id;
+        cardsEl.querySelectorAll('.bd-card').forEach(function (c) { c.classList.toggle('sel', c.getAttribute('data-n') === id); });
+        drawEdges();
+      }
+      function openNode(id) {
+        var n = g.nodes[id]; if (!n) return;
+        select(id);
+        var h = [];
+        n.visits.forEach(function (v, i) {
+          var from = v.prev && v.prev.node ? v.prev.node : null, lastPrev = v.prev ? v.prev.recs[v.prev.recs.length - 1] : null;
+          h.push('<div class="bd-visit"><div class="bd-vh"><b>第 ' + (i + 1) + ' 次来到这里</b><time>' + fmtTime(v.t0) + '</time>' +
+            (from ? '<span>从「' + esc(from.name) + '」' + (lastPrev && lastPrev.branch ? '选择「' + esc(htmlToText(lastPrev.branch.name || '')) + '」后' : '') + '来到这里</span>' : '') +
+            (v.steps.length > 1 ? '<span>这次来访中故事进展了 ' + v.steps.length + ' 段</span>' : '') + '</div>' +
+            renderGroup(v.recs.slice().sort(function (x, y) { return x.t - y.t; })) + '</div>');
+        });
+        drawer.querySelector('.bd-dt').textContent = n.name + (n.of > 1 ? '（进度 ' + (n.stage + 1) + ' / ' + n.of + '）' : '');
+        drawer.querySelector('.bd-db').innerHTML = h.join('');
+        drawer.classList.remove('hidden'); drawer.querySelector('.bd-db').scrollTop = 0;
+        fixClamps(drawer);
+      }
+
+      // 拖动卡片 / 平移 / 点击
+      var drag = null;
+      vw.addEventListener('pointerdown', function (e) {
+        if (e.button !== 0 && e.pointerType === 'mouse') return;
+        if (e.target.closest('textarea') || e.target.closest('button')) return;
+        var card = e.target.closest('.bd-card');
+        drag = { id: e.pointerId, x: e.clientX, y: e.clientY, card: card, moved: false };
+        if (card) { var nid = card.getAttribute('data-n'), noid = card.getAttribute('data-note'), p0 = nid ? pos[nid] : (function () { var nt = d.notes.find(function (x) { return x.id === noid; }); return [nt.x, nt.y]; })(); drag.nid = nid; drag.noid = noid; drag.p0 = p0.slice(); }
+        else { drag.v0 = [view.x, view.y]; }
+        try { vw.setPointerCapture(e.pointerId); } catch (e2) {}
+      });
+      vw.addEventListener('pointermove', function (e) {
+        if (!drag || e.pointerId !== drag.id) return;
+        var dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+        if (!drag.moved && Math.abs(dx) + Math.abs(dy) < 5) return;
+        drag.moved = true; e.preventDefault();
+        if (drag.card) {
+          var nx = Math.round(drag.p0[0] + dx / view.z), ny = Math.round(drag.p0[1] + dy / view.z);
+          drag.card.style.left = nx + 'px'; drag.card.style.top = ny + 'px'; drag.card.classList.add('dragging');
+          if (drag.nid) pos[drag.nid] = [nx, ny]; else { var nt = d.notes.find(function (x) { return x.id === drag.noid; }); nt.x = nx; nt.y = ny; }
+          drawEdges();
+        } else { view.x = drag.v0[0] + dx; view.y = drag.v0[1] + dy; applyView(); vw.classList.add('panning'); }
+      });
+      function endDrag(e) {
+        if (!drag || e.pointerId !== drag.id) return;
+        var dr = drag; drag = null; vw.classList.remove('panning');
+        if (dr.card) dr.card.classList.remove('dragging');
+        if (dr.moved) { if (dr.nid) d.pos[dr.nid] = pos[dr.nid].slice(); save(); return; }
+        if (!dr.card) { if (!linkFrom) { drawer.classList.add('hidden'); select(null); } return; }
+        var id = dr.nid || dr.noid;
+        if (linkFrom !== null) {
+          if (!linkFrom) { linkFrom = id; dr.card.classList.add('linkfrom'); setHint('再点另一张卡片，把线拉过去（Esc 取消）'); return; }
+          if (linkFrom !== id) {
+            var at = d.links.findIndex(function (l) { return (l.a === linkFrom && l.b === id) || (l.a === id && l.b === linkFrom); });
+            if (at >= 0) { d.links.splice(at, 1); toast('已剪断这根线'); } else { d.links.push({ a: linkFrom, b: id }); toast('已拉上一根线'); }
+            save(); drawEdges();
+          }
+          stopLink(); return;
+        }
+        if (dr.nid) openNode(dr.nid);
+      }
+      vw.addEventListener('pointerup', endDrag); vw.addEventListener('pointercancel', endDrag);
+      vw.addEventListener('wheel', function (e) {
+        e.preventDefault();
+        if (!e.ctrlKey && !e.metaKey) { view.x -= e.shiftKey ? e.deltaY : e.deltaX; view.y -= e.shiftKey ? 0 : e.deltaY; applyView(); return; }
+        var rc = vw.getBoundingClientRect(), mx = e.clientX - rc.left, my = e.clientY - rc.top;
+        var z = Math.max(0.25, Math.min(2, view.z * (e.deltaY < 0 ? 1.12 : 1 / 1.12)));
+        view.x = mx - (mx - view.x) * z / view.z; view.y = my - (my - view.y) * z / view.z; view.z = z; applyView();
+      }, { passive: false });
+      function stopLink() { linkFrom = null; board.classList.remove('linking'); board.querySelector('[data-bd="link"]').classList.remove('on'); cardsEl.querySelectorAll('.linkfrom').forEach(function (c) { c.classList.remove('linkfrom'); }); setHint(''); }
+      board.addEventListener('keydown', function (e) { if (e.key === 'Escape' && linkFrom !== null) stopLink(); });
+      cardsEl.addEventListener('change', function (e) {
+        var c = e.target.closest('.bd-note'); if (!c) return;
+        var nt = d.notes.find(function (x) { return x.id === c.getAttribute('data-note'); }); if (nt) { nt.text = e.target.value; save(); }
+      });
+      board.addEventListener('click', function (e) {
+        var bt = e.target.closest('[data-bd]'); if (!bt || bt.tagName === 'INPUT') return;
+        var act = bt.getAttribute('data-bd');
+        if (act === 'close') { drawer.classList.add('hidden'); select(null); }
+        else if (act === 'theme') { d.theme = bt.getAttribute('data-v'); save(); view.fit = true; renderBoard(b, host); }
+        else if (act === 'relayout') { if (Object.keys(d.pos).length && !confirm('清除你手动摆放的位置，重新自动排版？（便签和拉的线会保留）')) return; d.pos = {}; save(); view.fit = true; renderBoard(b, host); }
+        else if (act === 'fit') fit();
+        else if (act === 'zin' || act === 'zout') { var W = vw.clientWidth / 2, H = vw.clientHeight / 2, z = Math.max(0.25, Math.min(2, view.z * (act === 'zin' ? 1.2 : 1 / 1.2))); view.x = W - (W - view.x) * z / view.z; view.y = H - (H - view.y) * z / view.z; view.z = z; applyView(); }
+        else if (act === 'link') { if (linkFrom !== null) { stopLink(); return; } linkFrom = ''; bt.classList.add('on'); board.classList.add('linking'); setHint('拉线：先点一张卡片（Esc 取消）'); board.tabIndex = -1; board.focus(); }
+        else if (act === 'note') {
+          var W2 = vw.clientWidth, H2 = vw.clientHeight, nt = { id: 'note-' + Date.now().toString(36), x: Math.round((W2 / 2 - view.x) / view.z - BW / 2), y: Math.round((H2 / 3 - view.y) / view.z), text: '' };
+          d.notes.push(nt); save();
+          var tmp = document.createElement('div'); tmp.innerHTML = noteHtml(nt); cardsEl.appendChild(tmp.firstChild); drawEdges();
+          var ta = cardsEl.querySelector('[data-note="' + nt.id + '"] textarea'); if (ta) ta.focus();
+        }
+        else if (act === 'delnote') {
+          var c = bt.closest('.bd-note'), id = c.getAttribute('data-note'), ntx = d.notes.find(function (x) { return x.id === id; });
+          if (ntx && ntx.text && !confirm('撕掉这张便签？')) return;
+          d.notes = d.notes.filter(function (x) { return x.id !== id; }); d.links = d.links.filter(function (l) { return l.a !== id && l.b !== id; });
+          c.remove(); save(); drawEdges();
+        }
+      });
+      board.addEventListener('change', function (e) {
+        if (e.target.getAttribute('data-bd') === 'labels') { d.labels = e.target.checked; board.classList.toggle('labels', d.labels); save(); drawEdges(); }
+      });
+    }
+    var BOOKVIEW = 'board';
+    try { BOOKVIEW = localStorage.getItem('flc-bookview') || 'board'; } catch (e) {}
+    /** 夹在本书两次来访之间、2 小时内玩过的其他故事（很可能属于同一条剧情） */
+    function betweenSuggest(b) {
+      var keys = bookKeys(b), steps = stepsOf(all), out = {}, lastIn = {}, pend = {};
+      steps.forEach(function (s) {
+        if (keys[s.key]) {
+          var li = lastIn[s.char];
+          if (li && s.t0 - li.t1 < 2 * 3600 * 1000) (pend[s.char] || []).forEach(function (k) { out[k] = out[k] || { n: 0, after: li.key }; out[k].n++; });
+          lastIn[s.char] = s; pend[s.char] = [];
+        } else if (lastIn[s.char]) (pend[s.char] = pend[s.char] || []).push(s.key);
+      });
+      return out;
+    }
+    /** 按第一次玩到的时间，把新章节插到合适的位置（不打乱你已经排好的顺序） */
+    function insertByTime(b, key, m) {
+      if (b.chapters.some(function (c) { return c.key === key; })) return false;
+      var first = function (k) { return ((m[k] || []).reduce(function (x, r) { return Math.min(x, r.t); }, Infinity)); }, t = first(key), at = b.chapters.length;
+      for (var i = b.chapters.length - 1; i >= 0; i--) { if (first(b.chapters[i].key) <= t) { at = i + 1; break; } if (i === 0) at = 0; }
+      return addChapter(b, key, m, at);
+    }
     function renderBook(b, m) {
-      var adj = linkGraph(all), inBook = {}, total = 0;
+      var adj = linkGraph(all), inBook = {}, total = 0, bv = BOOKVIEW;
       b.chapters.forEach(function (c) { inBook[c.key] = 1; total += (m[c.key] || []).length; });
-      var h = ['<div class="fl-tab">'];
+      // 建议：游戏里直接相连的故事 + 夹在本书两段之间玩的故事
+      var sugg = {}, why = {};
+      b.chapters.forEach(function (c, i) { Object.keys(adj[c.key] || {}).forEach(function (k) { if (!inBook[k] && m[k] && !sugg[k]) { sugg[k] = 1; why[k] = '在游戏里和「' + c.name + '」直接相连'; } }); });
+      var bt = betweenSuggest(b);
+      Object.keys(bt).forEach(function (k) { if (!inBook[k] && m[k] && !sugg[k]) { sugg[k] = 1; why[k] = '玩本书故事的中途玩的（' + bt[k].n + ' 次）'; } });
+      var sk = Object.keys(sugg).sort(function (x, y) { return lastT(m[x]) - lastT(m[y]); });
+      var sh = '';
+      if (sk.length && b.chapters.length) {
+        sh = ('<section class="bsugg' + (bv === 'board' ? ' compact' : '') + '"><div class="fl-jlabel">自动建议</div><h3 class="fl-h3">可能属于这本日志的故事（' + sk.length + '）</h3>' +
+          '<div class="btools"><span class="fl-jmeta">会按第一次玩到的时间插到合适的位置。</span><span class="sp"></span><button data-b="addall">全部加入</button>' + (bv === 'board' ? '<button data-b="togsugg">展开 / 收起</button>' : '') + '</div>' +
+          '<div class="bsugg-list' + (bv === 'board' ? ' hidden' : '') + '">' +
+          sk.map(function (k) {
+            var info = storyInfo(m[k]);
+            return '<div class="brow">' + icon(info.image, 'fl-qicon', true) + '<div class="brow-t"><b>' + esc(info.name) + '</b><span>' + esc(why[k]) + ' · ' + m[k].length + ' 条记录</span></div>' +
+              '<button data-b="addsugg" data-key="' + esc(k) + '">加入</button></div>';
+          }).join('') + '</div></section>');
+        bmain._sugg = sk;
+      }
+      var h = ['<div class="fl-tab' + (bv === 'board' ? ' boardtab' : '') + '">'];
       h.push('<div class="bhead"><input class="btitle" value="' + esc(b.name) + '" aria-label="日志本名称" title="点击修改名称">' +
-        '<textarea class="bdesc" rows="2" placeholder="写点介绍：这本日志记的是哪条故事线……">' + esc(b.desc || '') + '</textarea>' +
-        '<div class="btools"><span class="bstat">' + b.chapters.length + ' 章 · ' + total + ' 条记录</span><span class="sp"></span>' +
+        '<textarea class="bdesc" rows="' + (bv === 'board' ? 1 : 2) + '" placeholder="写点介绍：这本日志记的是哪条故事线……">' + esc(b.desc || '') + '</textarea>' +
+        '<div class="btools"><span class="bd-seg bviews">' +
+          '<button data-b="bview" data-v="board" class="' + (bv === 'board' ? 'on' : '') + '" title="把故事钉在板上，用线串起来">🧵 线索板</button>' +
+          '<button data-b="bview" data-v="flow" class="' + (bv === 'flow' ? 'on' : '') + '" title="按你实际玩的先后顺序阅读，同一个故事来回几次会分开显示">📜 按进程</button>' +
+          '<button data-b="bview" data-v="chap" class="' + (bv === 'chap' ? 'on' : '') + '" title="每个故事一章，可调整顺序">📑 按章节</button></span>' +
+        '<span class="bstat">' + b.chapters.length + ' 章 · ' + total + ' 条记录</span><span class="sp"></span>' +
         '<button data-b="exp" data-f="html">导出网页</button><button data-b="exp" data-f="md">Markdown</button><button data-b="exp" data-f="txt">TXT</button>' +
         '<button data-b="delbook" class="danger">删除日志本</button></div></div>');
-      if (!b.chapters.length) h.push('<div class="empty">这本日志还是空的。<br>在任意故事卡片上点“📖 日志本”，就能把故事收进来；也可以看看左边“未归类的故事”。</div>');
-      b.chapters.forEach(function (c, i) {
-        var recs = (m[c.key] || []).slice().sort(function (x, y) { return x.t - y.t; }), name = recs.length ? storyInfo(recs).name : c.name;
-        h.push('<section class="chap" data-key="' + esc(c.key) + '"><h2 class="day chap-h"><span class="chap-n">第 ' + (i + 1) + ' 章</span><span class="chap-name">' + esc(name) + '</span>' +
-          '<span class="chap-tools"><button data-b="up" title="上移"' + (i === 0 ? ' disabled' : '') + '>↑</button><button data-b="down" title="下移"' + (i === b.chapters.length - 1 ? ' disabled' : '') + '>↓</button>' +
-          '<button data-b="remove" title="从这本日志移出（记录本身不会被删除）">移出</button></span></h2>' +
-          (recs.length ? renderGroup(recs) : '<p class="fl-jmeta">（这一章暂时没有记录。）</p>') + '</section>');
-      });
-      var sugg = {};
-      b.chapters.forEach(function (c, i) { Object.keys(adj[c.key] || {}).forEach(function (k) { if (!inBook[k] && m[k] && sugg[k] == null) sugg[k] = i; }); });
-      var sk = Object.keys(sugg);
-      if (sk.length) {
-        h.push('<section class="bsugg"><div class="fl-jlabel">自动建议</div><h3 class="fl-h3">可能属于这本日志的故事</h3><p class="fl-jmeta">在游戏里，这些故事和本书的章节是直接接续的。</p>' +
-          sk.map(function (k) {
-            var info = storyInfo(m[k]), after = b.chapters[sugg[k]];
-            return '<div class="brow">' + icon(info.image, 'fl-qicon', true) + '<div class="brow-t"><b>' + esc(info.name) + '</b><span>与第 ' + (sugg[k] + 1) + ' 章「' + esc(after.name) + '」相连 · ' + m[k].length + ' 条记录</span></div>' +
-              '<button data-b="addsugg" data-key="' + esc(k) + '" data-at="' + (sugg[k] + 1) + '">加入为第 ' + (sugg[k] + 2) + ' 章</button></div>';
-          }).join('') + '</section>');
+      if (!b.chapters.length) h.push('<div class="empty">这本日志还是空的。<br>在记录列表里点“☑ 多选”，可以一次选很多个故事收进来；也可以看看左边“未归类的故事”。</div>');
+      else if (bv === 'board') h.push(sh + '<div class="boardhost"></div>');
+      else if (bv === 'flow') {
+        var visits = bookVisits(b, all), cnt = {};
+        visits.forEach(function (v) { cnt[v.key] = (cnt[v.key] || 0) + 1; });
+        visits.forEach(function (v, i) {
+          var name = storyInfo(v.recs).name, tags = [];
+          if (cnt[v.key] > 1) tags.push('第 ' + v.nth + ' 次来到（共 ' + cnt[v.key] + ' 次）');
+          if (v.of > 1) tags.push('进度 ' + (v.stage + 1) + ' / ' + v.of);
+          h.push('<section class="chap visit" data-key="' + esc(v.key) + '"><h2 class="day chap-h"><span class="chap-n">' + (i + 1) + '</span><span class="chap-name">' + esc(name) + '</span>' +
+            (tags.length ? '<span class="vtag">' + esc(tags.join(' · ')) + '</span>' : '') + '</h2>' +
+            (v.skipped ? '<p class="fl-jmeta vskip">（中间还玩了 ' + v.skipped + ' 段不在这本日志里的故事）</p>' : '') +
+            renderGroup(v.recs.slice().sort(function (x, y) { return x.t - y.t; })) + '</section>');
+        });
+      } else {
+        h.push('<div class="btools chapbar"><span class="fl-jmeta">章节顺序会用在导出里。</span><span class="sp"></span><button data-b="sortchap" title="按第一次玩到的时间重新排列章节">按时间排序章节</button></div>');
+        b.chapters.forEach(function (c, i) {
+          var recs = (m[c.key] || []).slice().sort(function (x, y) { return x.t - y.t; }), name = recs.length ? storyInfo(recs).name : c.name;
+          h.push('<section class="chap" data-key="' + esc(c.key) + '"><h2 class="day chap-h"><span class="chap-n">第 ' + (i + 1) + ' 章</span><span class="chap-name">' + esc(name) + '</span>' +
+            '<span class="chap-tools"><button data-b="up" title="上移"' + (i === 0 ? ' disabled' : '') + '>↑</button><button data-b="down" title="下移"' + (i === b.chapters.length - 1 ? ' disabled' : '') + '>↓</button>' +
+            '<button data-b="remove" title="从这本日志移出（记录本身不会被删除）">移出</button></span></h2>' +
+            (recs.length ? renderGroup(recs) : '<p class="fl-jmeta">（这一章暂时没有记录。）</p>') + '</section>');
+        });
       }
+      if (bv !== 'board') h.push(sh);
       h.push('</div>');
       bmain.innerHTML = h.join('');
+      bmain.classList.toggle('boardmode', bv === 'board' && b.chapters.length > 0);
+      root.querySelector('.panel').classList.toggle('wide', bv === 'board' && booksMode);
+      var hostEl = bmain.querySelector('.boardhost');
+      if (hostEl) renderBoard(b, hostEl);
     }
     function renderSuggestions(m, lines) {
       var h = ['<div class="fl-tab"><div class="bhead"><div class="btitle static">🔗 自动发现的故事线</div>' +
@@ -1209,15 +1594,19 @@ var FLC = (function () {
     function renderUnfiled(m, keys) {
       keys.sort(function (a, b) { return lastT(m[b]) - lastT(m[a]); });
       var h = ['<div class="fl-tab"><div class="bhead"><div class="btitle static">🗂 未归类的故事</div>' +
-        '<p class="fl-jmeta">还没有收入任何日志本的故事（最近玩过的在前）。点“📖 日志本”收入，点“查看”在记录里看这个故事。</p></div>'];
+        '<p class="fl-jmeta">还没有收入任何日志本的故事（最近玩过的在前）。勾选想要的故事（按住 Shift 可以连选一整段），再在下方选择收入哪本日志。</p>' +
+        (keys.length ? '<div class="btools"><button data-b="pickall">全选</button><button data-b="pickday">只选最近一天</button><span class="sp"></span></div>' : '') + '</div>'];
       if (!keys.length) h.push('<div class="empty">所有故事都已经归类了。</div>');
+      var lastDayU = '';
       keys.forEach(function (k) {
-        var info = storyInfo(m[k]);
-        h.push('<div class="brow">' + icon(info.image, 'fl-qicon', true) + '<div class="brow-t"><b>' + esc(info.name) + '</b><span>' + m[k].length + ' 条记录 · 最近 ' + fmtTime(lastT(m[k])).slice(0, 16) + (info.char ? ' · ' + esc(info.char) : '') + '</span></div>' +
+        var info = storyInfo(m[k]), dl = dayLabel({ t: lastT(m[k]) });
+        if (dl !== lastDayU) { lastDayU = dl; h.push('<h2 class="day"><span>' + dl + '</span></h2>'); }
+        h.push('<div class="brow pickable" data-key="' + esc(k) + '"><label class="pickbox"><input type="checkbox"' + (sel.keys[k] ? ' checked' : '') + '></label>' + icon(info.image, 'fl-qicon', true) + '<div class="brow-t"><b>' + esc(info.name) + '</b><span>' + m[k].length + ' 条记录 · 最近 ' + fmtTime(lastT(m[k])).slice(0, 16) + (info.char ? ' · ' + esc(info.char) : '') + ((m[k][0] || {}).area ? ' · ' + esc(m[k][0].area) : '') + '</span></div>' +
           '<button data-b="view" data-key="' + esc(k) + '">查看</button><button data-a="book" data-key="' + esc(k) + '">📖 日志本</button></div>');
       });
       h.push('</div>');
       bmain.innerHTML = h.join('');
+      markSel(bmain);
     }
     function lastT(rs) { return (rs || []).reduce(function (x, r) { return Math.max(x, r.t); }, 0); }
     function fixClamps(el) {
@@ -1256,6 +1645,13 @@ var FLC = (function () {
         createBook(name.trim(), line).then(function (nb) { curBook = nb.id; refreshChips(); renderBooks(); toast('已建成日志本《' + nb.name + '》，共 ' + nb.chapters.length + ' 章'); });
         return;
       }
+      if (act === 'bview') { BOOKVIEW = btn.getAttribute('data-v'); try { localStorage.setItem('flc-bookview', BOOKVIEW); } catch (e2) {} renderBooks(); return; }
+      if (act === 'pickall' || act === 'pickday') {
+        var rows = Array.prototype.slice.call(bmain.querySelectorAll('.brow.pickable'));
+        if (act === 'pickday') { var d0 = null; rows = rows.filter(function (r) { var dh = r.previousElementSibling; while (dh && !dh.classList.contains('day')) dh = dh.previousElementSibling; var t = dh ? dh.textContent : ''; if (d0 == null) d0 = t; return t === d0; }); }
+        rows.forEach(function (r) { selSet(r.getAttribute('data-key'), true); }); markSel(bmain); return;
+      }
+      if (act === 'togsugg') { var sl = bmain.querySelector('.bsugg-list'); if (sl) sl.classList.toggle('hidden'); return; }
       if (act === 'view') {
         var rs = m[btn.getAttribute('data-key')] || []; if (!rs.length) return;
         setBooksMode(false); fStory.value = storyName(rs[0]); sortSel.value = 'asc'; apply();
@@ -1267,7 +1663,12 @@ var FLC = (function () {
       if (act === 'up' && idx > 0) { b.chapters.splice(idx - 1, 0, b.chapters.splice(idx, 1)[0]); }
       else if (act === 'down' && idx >= 0 && idx < b.chapters.length - 1) { b.chapters.splice(idx + 1, 0, b.chapters.splice(idx, 1)[0]); }
       else if (act === 'remove') { b.chapters.splice(idx, 1); }
-      else if (act === 'addsugg') { addChapter(b, btn.getAttribute('data-key'), m, +btn.getAttribute('data-at')); key = btn.getAttribute('data-key'); }
+      else if (act === 'addsugg') { key = btn.getAttribute('data-key'); insertByTime(b, key, m); }
+      else if (act === 'addall') { var nAdd = 0; (bmain._sugg || []).forEach(function (k) { if (insertByTime(b, k, m)) nAdd++; }); toast('已加入 ' + nAdd + ' 个故事'); key = null; }
+      else if (act === 'sortchap') {
+        var ft = function (k) { return (m[k] || []).reduce(function (x, r) { return Math.min(x, r.t); }, Infinity); };
+        b.chapters.sort(function (x, y) { return ft(x.key) - ft(y.key); }); toast('已按时间排列');
+      }
       else if (act === 'delbook') {
         if (!confirm('删除日志本《' + b.name + '》？\n只删除这本日志的目录，里面的故事记录都会保留。')) return;
         books = books.filter(function (x) { return x !== b; });
@@ -1280,8 +1681,104 @@ var FLC = (function () {
         return;
       } else return;
       var y = bmain.scrollTop;
-      saveBook(b).then(function () { refreshChips(key); renderBooks(); bmain.scrollTop = act === 'remove' || act === 'addsugg' ? y : y; });
+      saveBook(b).then(function () { refreshChips(key); renderBooks(); bmain.scrollTop = y; });
     });
+
+    /* ---------- 多选：一次把很多故事收进日志本 ---------- */
+    var sel = { on: false, keys: {}, order: [], last: null };
+    var selbar = document.createElement('div'); selbar.className = 'selbar hidden';
+    root.querySelector('.panel').appendChild(selbar);
+    function selCount() { return sel.order.length; }
+    function selSet(k, on) {
+      if (!k) return;
+      var has = !!sel.keys[k];
+      if (on && !has) { sel.keys[k] = 1; sel.order.push(k); }
+      else if (!on && has) { delete sel.keys[k]; sel.order = sel.order.filter(function (x) { return x !== k; }); }
+    }
+    function itemKey(el) {
+      if (el.hasAttribute('data-key')) return el.getAttribute('data-key');
+      var r = byId(el.getAttribute('data-id')); return storyKey(r);
+    }
+    function selItems(scope) { return Array.prototype.slice.call(scope.querySelectorAll('.fl-group[data-key], .fl-tab > article.rec[data-id], .list > article.rec[data-id], .brow.pickable[data-key]')); }
+    function markSel(scope) {
+      selItems(scope || root).forEach(function (el) { var k = itemKey(el); el.classList.toggle('picked', !!(k && sel.keys[k])); el.classList.toggle('nopick', !k); var cb = el.querySelector(':scope > .pickbox input'); if (cb) cb.checked = !!(k && sel.keys[k]); });
+      renderSelbar();
+    }
+    function renderSelbar() {
+      var n = selCount(), show = sel.on || n > 0;
+      selbar.classList.toggle('hidden', !show);
+      root.classList.toggle('selmode', sel.on);
+      var sb = root.querySelector('[data-h="sel"]'); if (sb) sb.classList.toggle('on', sel.on);
+      if (!show) return;
+      selbar.innerHTML = '<span class="seln">已选 <b>' + n + '</b> 个故事</span>' +
+        (sel.on ? '<span class="selhint">点卡片选中，按住 Shift 点另一张可以选中中间的全部</span>' : '') + '<span class="sp"></span>' +
+        (booksMode ? '' : '<button data-s2="all" title="选中当前搜索、筛选出的全部故事">全选筛选结果</button>') +
+        (n ? '<button data-s2="clear">清除</button>' : '') +
+        '<button data-s2="add" class="primary"' + (n ? '' : ' disabled') + '>收入日志本 ▾</button>' +
+        '<button data-s2="new"' + (n ? '' : ' disabled') + '>新建日志本…</button>' +
+        (sel.on ? '<button data-s2="done">完成</button>' : '');
+    }
+    function setSelMode(on) { sel.on = on; if (!on) { sel.keys = {}; sel.order = []; sel.last = null; } markSel(); }
+    function keysByTime(keys) {
+      var m = recsByKey(), ft = function (k) { return (m[k] || []).reduce(function (x, r) { return Math.min(x, r.t); }, Infinity); };
+      return keys.slice().sort(function (a, b) { return ft(a) - ft(b); });
+    }
+    function afterBulk(msg) {
+      toast(msg); sel.keys = {}; sel.order = []; sel.last = null;
+      refreshChips(); if (booksMode) renderBooks(); markSel();
+    }
+    selbar.addEventListener('click', function (e) {
+      var bt = e.target.closest('[data-s2]'); if (!bt) return;
+      var a = bt.getAttribute('data-s2');
+      if (a === 'done') { setSelMode(false); return; }
+      if (a === 'clear') { sel.keys = {}; sel.order = []; markSel(); return; }
+      if (a === 'all') { filtered.forEach(function (r) { selSet(storyKey(r), true); }); markSel(); toast('已选中 ' + selCount() + ' 个故事'); return; }
+      if (a === 'new') {
+        var ks = keysByTime(sel.order), nm = prompt('新日志本的名字（将收入 ' + ks.length + ' 个故事）：', storyInfo(recsByKey()[ks[0]] || []).name);
+        if (!nm || !nm.trim()) return;
+        createBook(nm.trim(), ks).then(function (b) { curBook = b.id; afterBulk('已新建日志本《' + b.name + '》，收入 ' + b.chapters.length + ' 个故事'); });
+        return;
+      }
+      if (a === 'add') {
+        closeBookMenu();
+        bmenu = document.createElement('div'); bmenu.className = 'bmenu';
+        bmenu.innerHTML = '<div class="bmenu-h">把 ' + selCount() + ' 个故事收入…</div>' +
+          (books.length ? books.map(function (b) { return '<button data-bm2="' + esc(b.id) + '">📖 ' + esc(b.name) + '<small>' + b.chapters.length + ' 章</small></button>'; }).join('') : '<div class="bmenu-empty">还没有日志本，先点“新建日志本”。</div>');
+        root.appendChild(bmenu);
+        var rc = bt.getBoundingClientRect(), w = bmenu.offsetWidth, hgt = bmenu.offsetHeight;
+        bmenu.style.left = Math.max(8, Math.min(rc.left, window.innerWidth - w - 8)) + 'px';
+        bmenu.style.top = Math.max(8, rc.top - hgt - 6) + 'px';
+        bmenu.addEventListener('click', function (ev) {
+          var x = ev.target.closest('[data-bm2]'); if (!x) return;
+          var b = books.find(function (y) { return y.id === x.getAttribute('data-bm2'); }); if (!b) return;
+          var m = recsByKey(), added = 0;
+          keysByTime(sel.order).forEach(function (k) { if (insertByTime(b, k, m)) added++; });
+          closeBookMenu();
+          saveBook(b).then(function () { afterBulk('已把 ' + added + ' 个故事收入《' + b.name + '》' + (added < selCount() ? '（其余本来就在里面）' : '')); });
+        });
+      }
+    });
+    root.querySelector('[data-h="sel"]').addEventListener('click', function () { setSelMode(!sel.on); });
+    // 多选模式下：点卡片就是选中 / 取消；Shift 连选
+    function onPickClick(e) {
+      var inUnfiled = e.target.closest('.brow.pickable');
+      if (inUnfiled) { if (e.target.closest('button, a')) return; }
+      else if (!sel.on || !list.contains(e.target)) return;
+      var el = inUnfiled || e.target.closest('.fl-group[data-key], .fl-tab > article.rec[data-id], .list > article.rec[data-id]');
+      if (!el) return;
+      if (e.target.closest('button, a, textarea, select')) return;
+      e.preventDefault(); e.stopPropagation();
+      var items = selItems(el.parentNode.closest('.list, .bmain') || root), k = itemKey(el); if (!k) return;
+      var on = !sel.keys[k], i = items.indexOf(el);
+      if (e.shiftKey && sel.last != null && items[sel.last]) {
+        var a = Math.min(sel.last, i), b = Math.max(sel.last, i);
+        for (var j = a; j <= b; j++) selSet(itemKey(items[j]), true);
+      } else selSet(k, on);
+      sel.last = i;
+      markSel();
+    }
+    list.addEventListener('click', onPickClick, true);
+    bmain.addEventListener('click', onPickClick, true);
 
     /* 导出菜单 */
     root.querySelector('[data-h="export"]').addEventListener('click', function (e) {
@@ -1509,6 +2006,7 @@ var FLC = (function () {
     esc: esc, toSafeHtml: toSafeHtml, htmlToText: htmlToText, fmtTime: fmtTime,
     makeStore: makeStore, makeMemoryStore: makeMemoryStore, makeIDBStore: makeIDBStore,
     exportJSON: exportJSON, exportMD: exportMD, exportTXT: exportTXT, exportHTML: exportHTML,
-    recToText: recToText, parseImport: parseImport, mountUI: mountUI, _alignTr: alignTr
+    recToText: recToText, parseImport: parseImport, mountUI: mountUI, _alignTr: alignTr,
+    _graph: { stepsOf: stepsOf, visitsOf: visitsOf, bookVisits: bookVisits, bookGraph: bookGraph, layoutGraph: layoutGraph }
   };
 })();

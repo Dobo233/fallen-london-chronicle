@@ -32,6 +32,7 @@ const S = { 100: st(100, 'The Velvet Letter', 'letter', [101, 102]), 200: st(200
     } else j = { phase: 'Available', storylets: [] };
     return route.fulfill({ contentType: 'application/json', body: JSON.stringify(j), headers: { 'access-control-allow-origin': '*' } });
   });
+  await ctx.addInitScript(() => { try { localStorage.setItem('flc-bookview', 'chap'); } catch (e) {} });   // 这个测试检查“按章节”视图
   const p = await ctx.newPage(); p.on('pageerror', e => console.log('PAGEERROR', e.message));
   p.on('dialog', d => d.type() === 'prompt' ? d.accept(d.message().includes('名字') ? '天鹅绒信件（长篇）' : '') : d.accept());
   await p.setViewportSize({ width: 1200, height: 900 });
